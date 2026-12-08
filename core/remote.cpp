@@ -7,8 +7,12 @@
 #include "remote.h"
 
 #include "crypto.h"
+#include "displays.h"
+#include "gzip.h"
 #include "library.h"
+#include "paths.h"
 #include "stoppable.h"
+#include "users.h"
 #include "ws.h"
 
 #include <httplib.h>
@@ -25,6 +29,7 @@
 
 namespace remote {
 namespace {
+std::atomic<long long> gSessionsGen{0};  // moves with every change of S().sessions (displays::listVersion: online)
 using namespace std::chrono_literals;
 
 constexpr int kApi = 1;                  // what the page checks: a newer page tells an older computer to update
@@ -36,6 +41,9 @@ const std::string kPage = (kBase.rfind("wss://", 0) == 0 ? "https://" : "http://
 
 struct Session {  // one open browser of a paired device
     std::string dev, enc, mac;
+    bool display = false;  // an away display (displays.h): what it sees is its display state, what it asks displays::answer
+    std::string shown;     // a display's last state sent, the position left out
+    std::chrono::steady_clock::time_point shownAt;
     std::mutex mu;  // seal + send in seq order
     unsigned long long seqOut = 0, seqIn = 0;
 };
@@ -74,7 +82,7 @@ std::string token(const std::string& secretHex) { return crypto::hex(crypto::hma
 std::string tokenHash(const std::string& secretHex) { return crypto::hex(crypto::sha256(token(secretHex))); }
 
 // What another device may do: browse and play, the queue, volume and outputs, playlists, favourites, tags, Listen Later,
-// radio, EQ / DSP — and see whether Qobuz / TIDAL are signed in (its pages need it). Never this computer's files (the
+// radio, EQ / DSP, the pages' saved filters — and see whether Qobuz / TIDAL are signed in (its pages need it). Never this computer's files (the
 // folder picker), its settings, signing in or out, updates, reports, a new Infinity Link address (the Core would connect
 // wherever it says), nor Remote access itself.
 bool allowed(const std::string& method, const std::string& path, const std::string& body) {
@@ -94,17 +102,23 @@ bool allowed(const std::string& method, const std::string& path, const std::stri
     }
     for (const char* x : {"/api/fs", "/api/settings", "/api/qobuz", "/api/update", "/api/crash", "/api/logreport",
                           "/api/events", "/api/outputs/link",
+                          "/api/display",  // a TV's own routes (displays.h): an away display reaches them by its own session
                           "/api/lan",  // apps on the network: its pairing code is for this network only
 
-                          "/api/dap/transfer", "/api/dap/sync", "/api/tagedit",
-                          "/api/backups/drive"})  // the Google sign-in: on this computer only  // a DAP's file server + its password, writing to it: a page on the same network only
+                          "/api/dap/transfer", "/api/dap/sync", "/api/tagedit", "/api/covers",  // writing files' tags and covers
+                          "/api/files",  // Library › Folders' files (owner 2026-11-21: at home only — not even a download)
+                          "/api/downloads/file", "/api/downloads/plan", "/api/downloads/have",  // the phone app's own (music files: never through the relay)
+                          "/api/backups/drive", "/api/lastfm", "/api/soundcard", "/api/share",
+                          "/api/ai"})  // the listener's AI key and tokens: on this computer and its own apps only (ai.h)  // the Google sign-in: on this computer only  // a DAP's file server + its password, writing to it: a page on the same network only
         if (under(x)) return false;
     if (method == "GET") return under("/api");
     if (method != "POST") return false;
     for (const char* x : {"/api/play", "/api/queue", "/api/transport", "/api/seek", "/api/volume", "/api/zone", "/api/outputs", "/api/sleep",
-                          "/api/takeback", "/api/playlists", "/api/favorites", "/api/later", "/api/tags", "/api/svc/favorite",
+                          "/api/takeback", "/api/handoff", "/api/playlists", "/api/favorites", "/api/later", "/api/tags", "/api/svc/favorite",
                           "/api/svc/playlist", "/api/radio/play", "/api/radio/saved", "/api/rp/play", "/api/autoplay", "/api/dsp", "/api/eq",
-                          "/api/autoeq/apply", "/api/airplay"})  // AirPlay 2 pairing: a code typed on the phone
+                          "/api/autoeq/apply", "/api/airplay", "/api/downloads", "/api/filters", "/api/home", "/api/pins",
+                          "/api/albums/primary",  // an album's primary version (api_library.cpp)
+                          "/api/displays"})  // Core for Mobile › Displays: add one by its code, Show / Stop (a display only sees what plays)  // AirPlay 2 pairing: a code typed on the phone
         if (under(x)) return true;
     return false;
 }
@@ -170,10 +184,12 @@ std::shared_ptr<Session> session(const std::string& s) {
     return it == S().sessions.end() ? nullptr : it->second;
 }
 
-// a response, in pieces of 256 KB
-void reply(const std::string& s, long long id, int st, const std::string& ct, const std::string& body) {
+// a response, in pieces of 256 KB; z: the page asked for gzip ("z" in its request — a page that can undo it, gzip.h) —
+// done before the sealing, which leaves nothing to compress
+void reply(const std::string& s, long long id, int st, const std::string& ct, std::string body, bool z = false) {
     auto x = session(s);
     if (!x) return;
+    z = z && gzipWorth(ct, body.size()) && gzip(body);
     size_t at = 0;
     do {
         const size_t n = std::min<size_t>(256 << 10, body.size() - at);
@@ -183,6 +199,7 @@ void reply(const std::string& s, long long id, int st, const std::string& ct, co
         if (!at) {
             h.set("st", json::num(st));
             h.set("ct", json::str(ct));
+            if (z) h.set("z", json::str("gzip"));
         }
         h.set("more", json::boolean(at + n < body.size()));
         if (!sealTo(s, *x, h, body.substr(at, n))) return;
@@ -190,20 +207,27 @@ void reply(const std::string& s, long long id, int st, const std::string& ct, co
     } while (at < body.size());
 }
 
+std::string viewFor(const std::string& data, const std::string& dev, std::map<int, std::string>& made);  // below, with events()
+
 void handle(const json::Value& j) {
     const std::string m = j["m"].str("GET"), p = j["p"].str();
     int st = 403;
     std::string ct = "application/json", body = "{\"error\":\"Not from another device\"}";
-    if (p.rfind("/api/", 0) == 0 && allowed(m, p, j["b"].str())) {
+    auto x = session(j["s"].str());
+    if (!x) return;  // gone while this waited in the queue (a tab closed, a bad MAC): no one to answer — x->dev below was a crash
+    if (x->display) {  // a display: only what plays (displays::answer), never this Core's API
+        if (m == "GET") displays::answer(x->dev, p, st, ct, body);
+    } else if (p.rfind("/api/", 0) == 0 && allowed(m, p, j["b"].str())) {
         httplib::Client c("127.0.0.1", S().port);
         c.set_read_timeout(120, 0);
         // marked: from another device (an iPad, a phone) — /api/host then says the Core is not on the one showing it
-        const httplib::Headers h{{"X-Infinity-Remote", "1"}};
+        httplib::Headers h{{"X-Infinity-Remote", "1"}, {users::kDeviceHeader, "remote:" + x->dev}};  // its profile (users.h)
+        if (!paths::localKey().empty()) h.emplace(paths::kLocalHeader, paths::localKey());  // a server Core (paths.h)
         auto r = m == "POST" ? c.Post(p, h, j["b"].str(), "application/json") : c.Get(p, h);
         if (!r) st = 502, body = "{\"error\":\"Infinity Core did not answer\"}";
         else st = r->status, ct = r->get_header_value("Content-Type"), body = std::move(r->body);
     }
-    reply(j["s"].str(), j["id"].i64(), st, ct, body);
+    reply(j["s"].str(), j["id"].i64(), st, ct, std::move(body), j["z"].i64() == 1);
 }
 
 void worker() {
@@ -234,6 +258,7 @@ void hello(const json::Value& m) {
     };
     if (!crypto::unb64(m["nb"].str(), nb) || nb.size() != 16) return no("bad");
     std::string secretHex, rekey;
+    bool display = false;
     {
         std::lock_guard<std::mutex> l(cfgMu);
         json::Value c = config();
@@ -243,6 +268,7 @@ void hello(const json::Value& m) {
         for (auto& x : devs.arr)
             if (x["id"].str() == dev) d = &x;
         if (!d) { save(c); return no("unknown"); }
+        display = (*d)["kind"].str() == "display";
         const std::string cur = (*d)["secret"].str(), next = (*d)["next"].str();
         bool changed = false;
         if (tokenHash(cur).substr(0, 16) == kid) secretHex = cur;
@@ -267,12 +293,14 @@ void hello(const json::Value& m) {
     const std::string K = crypto::hmac(secret, "infinity-session-v1" + nb + nc);
     auto x = std::make_shared<Session>();
     x->dev = dev;
+    x->display = display;
     x->enc = crypto::hmac(K, "enc");
     x->mac = crypto::hmac(K, "mac");
     std::string last;
     {
         std::lock_guard<std::mutex> l(S().mu);
         S().sessions[s] = x;
+        gSessionsGen++;
         last = S().lastEvent;
     }
     json::Value r;
@@ -290,7 +318,8 @@ void hello(const json::Value& m) {
     }
     json::Value ev;
     ev.set("t", json::str("ev"));
-    if (!last.empty()) sealTo(s, *x, ev, last);
+    if (display) x->shown.clear(), sealTo(s, *x, ev, displays::stateFor(dev));  // its own state, never the player's
+    else if (!last.empty()) { std::map<int, std::string> o; sealTo(s, *x, ev, viewFor(last, x->dev, o)); }
     S().cv.notify_all();  // the events stream starts with the first open device
 }
 
@@ -310,6 +339,7 @@ void sealed(const json::Value& m) {
             fprintf(stderr, "remote: a message that was not in order or not from the device — its session ends\n");
             std::lock_guard<std::mutex> g(S().mu);
             S().sessions.erase(s);
+            gSessionsGen++;
             return;
         }
         x->seqIn++;
@@ -339,11 +369,32 @@ void onMessage(long long gen, std::string&& data, bool binary) {
     else if (t == "gone") {
         std::lock_guard<std::mutex> l(S().mu);
         S().sessions.erase(m["s"].str());
+        gSessionsGen++;
     }
 }
 
 // the player state to every open device. The position alone moving (every 500 ms while it plays) goes out at most every
 // 5 s — the page moves its bar by itself; anything else at once; the stream's 15 s keep-alive (the same state) not at all
+// Profiles (users.h, sessions.h): the events stream carries every profile's own state (_by: {"<id>": state}) — each device
+// gets its profile's music; one with none yet: nothing playing. The rest of the message (library, scanning, …) is everyone's.
+// made: one per profile per message
+std::string viewFor(const std::string& data, const std::string& dev, std::map<int, std::string>& made) {
+    json::Value full;
+    if (!json::parse(data, full) || full.type != json::Value::Obj) return data;
+    const json::Value by = full["_by"];
+    std::vector<std::pair<std::string, json::Value>> kept;
+    for (auto& kv : full.obj) if (kv.first != "_by") kept.push_back(kv);
+    full.obj = std::move(kept);
+    if (users::count() <= 1 || by.type != json::Value::Obj) return json::dump(full);
+    const int u = users::userOf("remote:" + dev);
+    if (auto it = made.find(u); it != made.end()) return it->second;
+    json::Value s = by[std::to_string(u)];
+    if (s.type != json::Value::Obj) s = users::othersView(full, 1, true);  // no music of its own yet
+    for (const char* k : {"library", "scanning", "playlists", "plays", "displays", "linkOnline"})
+        if (full.has(k)) s.set(k, full[k]);
+    return made[u] = json::dump(s);
+}
+
 void events() {
     for (;;) {
         long long gen;
@@ -362,14 +413,16 @@ void events() {
         }
         std::string buf, lastData, lastKey;
         auto lastSent = std::chrono::steady_clock::now() - 1h;
-        c.Get("/api/events", [&](const char* d, size_t n) {
+        // every profile's own state (_by): each device gets its own profile's music (viewFor)
+        httplib::Headers hs{{"X-Infinity-Remote", "1"}, {"X-Infinity-Events", "full"}};
+        if (!paths::localKey().empty()) hs.emplace(paths::kLocalHeader, paths::localKey());  // a server Core (paths.h)
+        c.Get("/api/events", hs, [&](const char* d, size_t n) {
             buf.append(d, n);
             for (size_t e; (e = buf.find("\n\n")) != std::string::npos;) {
                 std::string ev = buf.substr(0, e);
                 buf.erase(0, e + 2);
                 if (ev.rfind("data: ", 0) != 0) continue;
                 std::string data = ev.substr(6);
-                if (data == lastData) continue;
                 std::string key = data;
                 if (size_t at = key.find("\"positionMs\":"); at != std::string::npos) key.erase(at, key.find_first_of(",}", at) - at);
                 const auto t = std::chrono::steady_clock::now();
@@ -379,11 +432,30 @@ void events() {
                     S().lastEvent = data;
                     to = S().sessions;
                 }
-                if (key == lastKey && t - lastSent < 5s) continue;
-                lastData = data, lastKey = key, lastSent = t;
                 json::Value h;
                 h.set("t", json::str("ev"));
-                for (auto& [s, x] : to) sealTo(s, *x, h, data);
+                // a display: its own state (displays.h) — on a change, the position alone at most every 5 s; checked on
+                // every message of the stream (its 15 s keep-alive too: lyrics / a translation that came while paused)
+                std::map<std::string, std::string> made;
+                for (auto& [s, x] : to) {
+                    if (!x->display) continue;
+                    auto it = made.find(x->dev);
+                    if (it == made.end()) it = made.emplace(x->dev, displays::stateFor(x->dev)).first;
+                    std::string k = it->second;
+                    if (size_t at = k.find("\"pos\":"); at != std::string::npos) k.erase(at, k.find_first_of(",}", at) - at);
+                    if (k == x->shown && t - x->shownAt < 5s) continue;
+                    x->shown = k, x->shownAt = t;
+                    sealTo(s, *x, h, it->second);
+                }
+                if (data == lastData) continue;
+                if (key == lastKey && t - lastSent < 5s) continue;
+                lastData = data, lastKey = key, lastSent = t;
+                // Profiles (users.h): the music's owner sees it all, anyone else who and where (never what)
+                std::map<int, std::string> views;
+                for (auto& [s, x] : to) {
+                    if (x->display) continue;
+                    sealTo(s, *x, h, viewFor(data, x->dev, views));
+                }
             }
             std::lock_guard<std::mutex> l(S().mu);
             return S().connected && !S().sessions.empty() && S().gen == gen && !S().quit;
@@ -416,6 +488,7 @@ void run() {
             gen = ++S().gen;
             S().connected = false, S().closed = false;
             S().sessions.clear();
+            gSessionsGen++;
         }
         ws::Events ev;
         ev.open = [gen] {
@@ -438,6 +511,7 @@ void run() {
                 if (S().connected) fprintf(stderr, "remote: connection ended (%s)\n", why.c_str());
                 S().connected = false, S().closed = true, S().error = why;
                 S().sessions.clear();
+                gSessionsGen++;
             }
             S().cv.notify_all();
         };
@@ -509,6 +583,7 @@ json::Value status() {
     if (on && !S().connected && !S().error.empty()) o.set("error", json::str(S().error));
     int open = 0;
     for (auto& d : c["devices"].arr) {
+        if (d["kind"].str() == "display") continue;  // Settings › Displays lists them
         int n = 0;
         for (auto& [s, x] : S().sessions) n += x->dev == d["id"].str();
         open += n;
@@ -569,6 +644,7 @@ json::Value set(const json::Value& v) {
             std::lock_guard<std::mutex> g(S().mu);
             for (auto it = S().sessions.begin(); it != S().sessions.end();)
                 it = it->second->dev == v["remove"].str() ? S().sessions.erase(it) : std::next(it);
+            gSessionsGen++;
         }
         if (v.has("rename")) {
             json::Value devs = c["devices"];
@@ -584,5 +660,51 @@ json::Value set(const json::Value& v) {
     json::Value o = status();
     if (!link.empty()) o.set("link", json::str(link));
     return o;
+}
+}  // namespace remote
+
+namespace remote {
+json::Value addDisplay(const std::string& id, const std::string& name) {
+    std::lock_guard<std::mutex> l(cfgMu);
+    json::Value c = config();
+    if (!c["on"].boolean() || c["room"].str().size() != 32) return json::Value();
+    json::Value d;
+    const std::string secret = crypto::hex(crypto::random(32));
+    d.set("id", json::str(id));
+    d.set("name", json::str(name.substr(0, 60)));
+    d.set("kind", json::str("display"));
+    d.set("secret", json::str(secret));
+    d.set("added", json::num(now()));
+    d.set("lastSeen", json::num(0));
+    d.set("pending", json::boolean(true));  // dropped when its page never comes within 15 minutes; a secret of its own then
+    json::Value devs = c["devices"];
+    devs.push(d);
+    c.set("devices", devs);
+    save(c);
+    pushAllow(c);
+    json::Value o;
+    o.set("relay", json::str(kBase));
+    o.set("room", c["room"]);
+    o.set("dev", json::str(id));
+    o.set("secret", json::str(secret));
+    return o;
+}
+void removeDevice(const std::string& id) {
+    json::Value v;
+    v.set("remove", json::str(id));
+    set(v);
+}
+bool hasDevice(const std::string& id) {
+    std::lock_guard<std::mutex> l(cfgMu);
+    json::Value c = config();
+    if (dropExpired(c)) save(c);
+    for (auto& d : c["devices"].arr) if (d["id"].str() == id) return true;
+    return false;
+}
+long long sessionsGen() { return gSessionsGen; }
+bool online(const std::string& id) {
+    std::lock_guard<std::mutex> l(S().mu);
+    for (auto& [s, x] : S().sessions) if (x->dev == id) return true;
+    return false;
 }
 }  // namespace remote

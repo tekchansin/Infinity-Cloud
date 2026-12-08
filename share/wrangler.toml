@@ -6,11 +6,15 @@ workers_dev = false  # only reachable via share.anantarultimate.com
 routes = [{ pattern = "share.anantarultimate.com", custom_domain = true }]
 
 [triggers]
-crons = ["0 * * * *"]  # hourly ip_hash purge (GDPR retention)
+crons = ["0 * * * *"]  # hourly ip_hash purge (GDPR retention) + old logs / share cards
 
 [[d1_databases]]
 binding = "DB"
 database_name = "infinity-share"
 database_id = "<your D1 database id>"
+
+[[r2_buckets]]
+binding = "CARDS"  # share cards' pictures (c/<id>/card.jpg + og.jpg), deleted after 120 days by the cron
+bucket_name = "infinity-share-cards"
 
 # Secrets (wrangler secret put): ADMIN_KEY — moderation delete; SALT — IP hash salt.

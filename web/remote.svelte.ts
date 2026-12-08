@@ -8,19 +8,27 @@ import { tr, tk } from './i18n'
 // gives it a secret of its own on its first visit, so the link it came with stops working.
 import { b64, bytes, cat, deviceToken, random, Session, unb64, unhex } from './remote-crypto'
 import { ingressBase } from './ingress'
+import { isWeb } from './web'
 import { reload } from './leave'
 
 // Home Assistant's Ingress serves the Core's own UI at the box's address: not the Remote (it showed the pairing page there,
-// owner 2026-11-08)
-export const isRemote = !ingressBase && !['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
+// owner 2026-11-08); nor does a Docker Core to a browser on the network (web.ts)
+// … nor the public demo Core (core/demo.h) opened in a browser: no pairing there, it is open to anyone as it is
+export const isRemote = !ingressBase && !isWeb && !['127.0.0.1', 'localhost', '[::1]', 'demo.anantarultimate.com'].includes(location.hostname)
 export const REMOTE_API = 1  // what this page speaks; a computer saying less runs an older Infinity
 // a phone that opens the desktop page goes to the phone UI (/m/) before anything starts here: a Service Worker registering
-// while the page leaves never took the next page — the phone stayed on "Connecting…" (owner, away from home, 2026-11-07)
-export const toPhone = isRemote && !location.pathname.startsWith('/m/') && matchMedia('(max-width: 700px)').matches
+// while the page leaves never took the next page — the phone stayed on "Connecting…" (owner, away from home, 2026-11-07).
+// A tablet too, at any width (owner 2026-11-20): what is used with a finger and has no pointer to hover with gets the page
+// made for fingers — it lays itself out for the room it has (mobile/size.svelte.ts); the desktop page is for a mouse
+export const toPhone = (isRemote || isWeb) && !location.pathname.startsWith('/m/') && matchMedia('(max-width: 700px), (hover: none) and (pointer: coarse)').matches
 
 type Device = { room: string; dev: string; secret: string }  // secret: hex
 export type Res = { st: number; ct: string; body: ArrayBuffer }
-type Pending = { resolve: (r: Res) => void; parts: Uint8Array[]; st: number; ct: string; timer: ReturnType<typeof setTimeout> }
+type Pending = { resolve: (r: Res) => void; parts: Uint8Array[]; st: number; ct: string; z?: boolean; timer: ReturnType<typeof setTimeout> }
+// answers come gzipped when this browser can undo it (Chrome 80, Safari 16.4, Firefox 113; an older one asks for none):
+// a 350,000-track library's Albums list is 7.4 MB of JSON, over a phone's data (core/gzip.h; the computer gzips before it seals)
+const canGunzip = typeof DecompressionStream === 'function'
+const gunzip = (parts: Uint8Array[]) => new Response(new Blob(parts as BlobPart[]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
 
 // paired: this browser has a device; socket: open to the room; core: the computer is there; ready: the sealed session is
 // up; old: the computer runs an older Infinity; error: what stops it (no longer paired, …)
@@ -105,7 +113,7 @@ async function onBinary(buf: ArrayBuffer) {
   const plain = await session.unseal(new Uint8Array(buf, 4 + n))
   if (!plain) { ws?.close(); return }  // not from the computer, or out of order: a new session
   const m = new DataView(plain.buffer, plain.byteOffset).getUint32(0)
-  const h = JSON.parse(new TextDecoder().decode(plain.subarray(4, 4 + m))) as { t: string; id?: number; st?: number; ct?: string; more?: boolean; secret?: string }
+  const h = JSON.parse(new TextDecoder().decode(plain.subarray(4, 4 + m))) as { t: string; id?: number; st?: number; ct?: string; z?: string; more?: boolean; secret?: string }
   const body = plain.subarray(4 + m)
   if (h.t === 'ev') {
     const state = JSON.parse(new TextDecoder().decode(body))
@@ -116,12 +124,13 @@ async function onBinary(buf: ArrayBuffer) {
   } else if (h.t === 'res' && h.id !== undefined) {
     const p = pending.get(h.id)
     if (!p) return
-    if (h.st !== undefined) { p.st = h.st; p.ct = h.ct ?? '' }
+    if (h.st !== undefined) { p.st = h.st; p.ct = h.ct ?? ''; p.z = h.z === 'gzip' }
     p.parts.push(body)
     if (h.more) return
     pending.delete(h.id)
     clearTimeout(p.timer)
-    p.resolve({ st: p.st, ct: p.ct, body: cat(...p.parts).buffer as ArrayBuffer })
+    if (!p.z) return p.resolve({ st: p.st, ct: p.ct, body: cat(...p.parts).buffer as ArrayBuffer })
+    try { p.resolve({ st: p.st, ct: p.ct, body: await gunzip(p.parts) }) } catch { p.resolve(fake(502, tk('No answer'))) }
   }
 }
 
@@ -172,7 +181,7 @@ export function request(m: string, p: string, b: string): Promise<Res> {
       pending.set(id, entry)
       const s = session!, sock = ws!
       sendChain = sendChain.then(async () => {
-        const sealed = await s.seal(bytes(JSON.stringify({ t: 'req', id, m, p, b })))
+        const sealed = await s.seal(bytes(JSON.stringify(canGunzip ? { t: 'req', id, m, p, b, z: 1 } : { t: 'req', id, m, p, b })))
         if (session === s && sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ t: 'x', c: b64(sealed) }))
       })
     }

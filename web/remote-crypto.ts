@@ -39,8 +39,8 @@ export async function deviceToken(secret: Uint8Array) {
 }
 
 export class Session {
-  private seqOut = 0n
-  private seqIn = 0n
+  private seqOut = BigInt(0)
+  private seqIn = BigInt(0)
   private enc: CryptoKey
   private mac: CryptoKey
   private inDir: number

@@ -6,7 +6,7 @@ workers_dev = false  # only via meta.anantarultimate.com
 routes = [{ pattern = "meta.anantarultimate.com", custom_domain = true }]
 
 [triggers]
-crons = ["30 3 * * *"]  # daily: drop answers older than 60 days
+crons = ["* * * * *"]  # every minute: one half answer asked again; 03:30 UTC also drops answers older than 60 days
 
 [[d1_databases]]
 binding = "DB"
