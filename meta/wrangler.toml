@@ -6,11 +6,15 @@ workers_dev = false  # only via meta.anantarultimate.com
 routes = [{ pattern = "meta.anantarultimate.com", custom_domain = true }]
 
 [triggers]
-crons = ["* * * * *"]  # every minute: one half answer asked again; 03:30 UTC also drops answers older than 60 days
+crons = ["* * * * *"]  # every minute: one half answer asked again, 10 answers from before R2 moved there
 
 [[d1_databases]]
 binding = "DB"
 database_name = "infinity-meta"
 database_id = "<your D1 database id>"
+
+[[r2_buckets]]
+binding = "ANSWERS"  # the whole answers; lifecycle rule "one-year": gone when not written for 365 days
+bucket_name = "infinity-meta-answers"
 
 # Secret (wrangler secret put): LASTFM_KEY — Last.fm similar artists (optional: without it that part is left out).

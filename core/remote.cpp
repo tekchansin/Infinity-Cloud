@@ -118,6 +118,7 @@ bool allowed(const std::string& method, const std::string& path, const std::stri
                           "/api/svc/playlist", "/api/radio/play", "/api/radio/saved", "/api/rp/play", "/api/autoplay", "/api/dsp", "/api/eq",
                           "/api/autoeq/apply", "/api/airplay", "/api/downloads", "/api/filters", "/api/home", "/api/pins",
                           "/api/albums/primary",  // an album's primary version (api_library.cpp)
+                          "/api/firstrun",  // the tour seen (api_settings.cpp): nothing else
                           "/api/displays"})  // Core for Mobile › Displays: add one by its code, Show / Stop (a display only sees what plays)  // AirPlay 2 pairing: a code typed on the phone
         if (under(x)) return true;
     return false;

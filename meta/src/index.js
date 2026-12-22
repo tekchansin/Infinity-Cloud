@@ -8,7 +8,7 @@
 //   GET /v1/album?album=<title>&artist=<name>  → {status, source, date, albumArtist, genre, tracks: [{disc, no, title}]} — an album's
 //     own tags from MusicBrainz (CC0), for Library Health › Find missing tags online (InfinityDesktop core/api_tagfill.cpp)
 const UA = 'InfinityRecipeServer/1.0 (https://anantarultimate.com)';
-const KEEP_MS = 30 * 86400_000, RETRY_MS = 10 * 60_000, LANGS = ['en', 'th', 'ja', 'zh', 'ko'];
+const DAY = 86400_000, RETRY_MS = 10 * 60_000, LANGS = ['en', 'th', 'ja', 'zh', 'ko'];
 const WHO = new Set(['Q5', 'Q215380', 'Q5741069', 'Q2088357', 'Q9212979', 'Q216337', 'Q641066']);  // people / bands (Wikidata P31)
 const SKIP = new Set(['references', 'external links', 'see also', 'notes', 'further reading', 'sources', 'bibliography', 'discography',
   'filmography', 'awards and nominations', 'footnotes', 'citations', 'track listing', 'personnel', 'charts', 'weekly charts',
@@ -49,7 +49,7 @@ const MB_WAIT_MS = 4000;
 async function mbTurn(env) {
   const now = Date.now();
   const at = await env.DB.prepare("UPDATE throttle SET at = max(at + 1100, ?) WHERE name = 'mb' AND at + 1100 <= ? RETURNING at")
-    .bind(now, now + MB_WAIT_MS).first('at');
+    .bind(now, now + MB_WAIT_MS).first('at').catch((e) => console.log('no slot from D1', String(e)));  // e.g. the day's writes used up
   if (at == null) return false;
   if (at > now) await sleep(at - now);
   return true;
@@ -261,8 +261,9 @@ export async function fetchGenre(env, name, lang) {
   return reached ? { name, status: 'none' } : { name, status: 'none', partial: true };
 }
 
-// an album's tags (2026-12-02): the releases that match the title and the artist; the date of the first of them (the best match is
-// often a reissue), the rest from the best one. key = "<album>\u001f<artist>". MusicBrainz only: its data is CC0; the Core asks
+// an album's tags (2026-12-02): the best release that matches the title and the artist (an album before a single of that name),
+// and the date its release group came out first: the best match is often a reissue, and a search shows 10 of its editions
+// (2026-12-21: Kind of Blue read 1987, not 1959). key = "<album>\u001f<artist>". MusicBrainz only: its data is CC0; the Core asks
 // iTunes / Kugou / the stores itself
 const titleKey = (s) => norm(s).replace(/[\u2018\u2019\u201c\u201d\u2026'".,!?()\[\]:;\-–—\s]/g, '');
 export async function fetchAlbum(env, key) {
@@ -276,73 +277,139 @@ export async function fetchAlbum(env, key) {
   const hits = (sr.releases ?? []).filter((r) => titleKey(r.title) === a && (titleKey(credit(r['artist-credit'])).includes(b) || b.includes(titleKey(credit(r['artist-credit'])))));
   if (!hits.length) return { status: 'none' };
   const first = hits.map((r) => r.date ?? '').filter((d) => /^\d{4}/.test(d)).sort()[0] ?? '';
-  const best = hits.find((r) => r.status === 'Official') ?? hits[0];
-  const rel = await mb(env, `release/${best.id}?fmt=json&inc=recordings+artist-credits+genres`, st);
+  const official = hits.filter((r) => r.status === 'Official');
+  const best = official.find((r) => r['release-group']?.['primary-type'] === 'Album') ?? official[0] ?? hits[0];
+  const rel = await mb(env, `release/${best.id}?fmt=json&inc=recordings+artist-credits+genres+release-groups`, st);
   if (!rel) return { status: 'ok', source: 'MusicBrainz', date: first.slice(0, 4), albumArtist: credit(best['artist-credit']), genre: '', tracks: [], partial: st.failed || undefined };
   const tracks = [];
   (rel.media ?? []).forEach((m, i) => (m.tracks ?? []).forEach((t) => tracks.push({ disc: i + 1, no: t.position, title: t.title })));
-  return { status: 'ok', source: 'MusicBrainz', date: first.slice(0, 4), albumArtist: credit(rel['artist-credit']), genre: rel.genres?.[0]?.name ?? '', tracks };
+  const born = rel['release-group']?.['first-release-date'] ?? '';
+  return { status: 'ok', source: 'MusicBrainz', date: (/^\d{4}/.test(born) ? born : first).slice(0, 4), albumArtist: credit(rel['artist-credit']), genre: rel.genres?.[0]?.name ?? '', tracks };
 }
 
 // kind 'artist2' (2026-11-22): the key keeps the name's case — the old lowercase 'artist' rows age out (cron, 60 days);
-// 'genre' (2026-11-26). Each path's kind and what asks the sources for it
-const KINDS = { '/v1/artist': 'artist2', '/v1/genre': 'genre', '/v1/album': 'album' };
-const FETCH = { artist2: fetchArtist, genre: fetchGenre, album: fetchAlbum };
-// a half answer (a source did not answer: partial) is kept 10 minutes, a whole one 30 days — `fetched` is set back so
-// both expire through the same `age < KEEP_MS`
-const halfAt = () => Date.now() - KEEP_MS + RETRY_MS;
-// the next 10 minutes' askers take the kept answer instead of asking the sources as well (no row: nothing happens)
-const claim = (env, kind, key, lang) => env.DB.prepare('UPDATE answers SET fetched = ? WHERE kind = ? AND key = ? AND lang = ?').bind(halfAt(), kind, key, lang).run();
+// 'genre' (2026-11-26); 'album2' (2026-12-21): the old 'album' answers can hold a reissue's year. Each path's kind and what asks
+// the sources for it — a kind that is not here is dropped by the cron
+const KINDS = { '/v1/artist': 'artist2', '/v1/genre': 'genre', '/v1/album': 'album2' };
+const FETCH = { artist2: fetchArtist, genre: fetchGenre, album2: fetchAlbum };
+// Where answers are kept (2026-12-21: D1 alone was full at the Free plan's 500 MB, 100k answers):
+//   whole ones in R2, <kind>/<lang>/<sha256 of the key>, `until` = when the sources are asked again. Not touched for a year =
+//   gone (the bucket's lifecycle rule). An old one is still served while the new one is fetched, or when no source answers.
+//   half ones (partial: a source did not answer) in D1, asked again after 10 minutes by the next asker or the cron.
+const lasts = (v) => (v.status === 'ok' ? 90 : 30) * DAY;  // "none" sooner: the artist may be in MusicBrainz by then
+const D1_MS = 30 * DAY;  // a D1 row is due when `fetched` is this old; a half answer's is set back so that is in 10 minutes
+const halfAt = () => Date.now() - D1_MS + RETRY_MS;
+const WHERE = 'WHERE kind = ? AND key = ? AND lang = ?';
+async function place(kind, key, lang) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key)));  // a key can be longer than R2 allows
+  return `${kind}/${lang}/${[...h].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+const putR2 = async (env, kind, key, lang, body, until) => env.ANSWERS.put(await place(kind, key, lang), body,
+  { httpMetadata: { contentType: 'application/json' }, customMetadata: { until: String(until) } });
 
-// ask the sources, keep what they said. Never trades a whole answer for a worse one: a source's blip leaves the old one
-// (the claim asks again in 10 minutes); one found once and not now keeps the old answer 30 days more.
-export async function refresh(env, kind, key, lang, cached) {
-  const fresh = await FETCH[kind](env, key, lang);
-  let keep = fresh, at = Date.now();
-  if (fresh.partial) {
-    if (cached && !cached.partial) return cached;
-    at = halfAt();
-  } else if (cached?.status === 'ok' && fresh.status !== 'ok') {
-    keep = { ...cached };
-    delete keep.partial;
-  }
-  await env.DB.prepare('INSERT OR REPLACE INTO answers (kind, key, lang, json, fetched, partial) VALUES (?, ?, ?, ?, ?, ?)')
-    .bind(kind, key, lang, JSON.stringify(keep), at, keep.partial ? 1 : 0).run();
-  return keep;
+// { v, until } or null
+async function kept(env, kind, key, lang) {
+  const o = await env.ANSWERS.get(await place(kind, key, lang)).catch((e) => console.log('R2 not read', String(e)));
+  if (o) return { v: await o.json(), until: Number(o.customMetadata?.until) || 0 };
+  const row = await env.DB.prepare(`SELECT json, fetched FROM answers ${WHERE}`).bind(kind, key, lang).first()
+    .catch((e) => console.log('D1 not read', String(e)));
+  if (!row) return null;
+  const v = JSON.parse(row.json);
+  return { v, until: row.fetched + (v.partial ? D1_MS : lasts(v)) };  // whole: from before R2, not moved yet (scheduled())
 }
 
-// kept and young → it; kept and old (30 days) → it now, a new one behind it (stale-while-revalidate: nobody waits for a
-// refresh); nothing kept, or only a half answer → the sources now. ttl = seconds Cloudflare's cache may keep this answer.
-async function answer(env, ctx, kind, key, lang) {
-  const row = await env.DB.prepare('SELECT json, fetched FROM answers WHERE kind = ? AND key = ? AND lang = ?').bind(kind, key, lang).first();
-  const cached = row ? JSON.parse(row.json) : null, left = row ? KEEP_MS - (Date.now() - row.fetched) : 0;
-  const ttl = (v, ms) => v.partial ? RETRY_MS / 1000 : Math.max(60, Math.min(86400, Math.floor(ms / 1000)));
-  if (cached && left > 0) return { v: cached, ttl: ttl(cached, left) };
-  await claim(env, kind, key, lang);
-  if (cached && !cached.partial) {
-    ctx.waitUntil(refresh(env, kind, key, lang, cached));
-    return { v: cached, ttl: RETRY_MS / 1000 };
+// Keeping an answer never fails the asker, who has it already (2026-12-21: every new answer was a 500).
+export async function keep(env, kind, key, lang, v, until) {
+  try {
+    if (v.partial) {
+      await env.DB.prepare('INSERT OR REPLACE INTO answers (kind, key, lang, json, fetched, partial) VALUES (?, ?, ?, ?, ?, 1)')
+        .bind(kind, key, lang, JSON.stringify(v), halfAt()).run();
+      return;
+    }
+    const put = () => putR2(env, kind, key, lang, JSON.stringify(v), until);
+    await put().catch(async () => { await sleep(1200); await put() });  // R2 takes one write a second per object (the claim, then this)
+    await env.DB.prepare(`DELETE FROM answers ${WHERE}`).bind(kind, key, lang).run();  // its half answer, or its row from before R2
+  } catch (e) { console.log('answer not kept', String(e)) }
+}
+
+// the next 10 minutes' askers take the kept answer instead of asking the sources as well (nothing kept: nothing happens)
+async function claim(env, kind, key, lang, v) {
+  if (v && !v.partial) return keep(env, kind, key, lang, v, Date.now() + RETRY_MS);
+  if (v) await env.DB.prepare(`UPDATE answers SET fetched = ? ${WHERE}`).bind(halfAt(), kind, key, lang).run().catch((e) => console.log('claim failed', String(e)));
+}
+
+// ask the sources, keep what they said. Never trades a whole answer for a worse one: a source's blip leaves the old one
+// (the claim asks again in 10 minutes); one found once and not now keeps the old answer as long again.
+export async function refresh(env, kind, key, lang, cached) {
+  let v = await FETCH[kind](env, key, lang);
+  if (v.partial && cached && !cached.partial) return cached;
+  if (!v.partial && cached?.status === 'ok' && v.status !== 'ok') {
+    v = { ...cached };
+    delete v.partial;
   }
-  const v = await refresh(env, kind, key, lang, cached);
-  return { v, ttl: ttl(v, KEEP_MS) };
+  await keep(env, kind, key, lang, v, Date.now() + lasts(v));
+  return v;
+}
+
+// kept and young → it; kept and old → it now, a new one behind it (stale-while-revalidate: nobody waits for a refresh);
+// nothing kept, or only a half answer → the sources now. ttl = seconds Cloudflare's cache may keep this answer.
+async function answer(env, ctx, kind, key, lang) {
+  const k = await kept(env, kind, key, lang), left = k ? k.until - Date.now() : 0;
+  const ttl = (v, ms) => v.partial ? RETRY_MS / 1000 : Math.max(60, Math.min(86400, Math.floor(ms / 1000)));
+  if (left > 0) return { v: k.v, ttl: ttl(k.v, left) };
+  await claim(env, kind, key, lang, k?.v);
+  if (k && !k.v.partial) {
+    ctx.waitUntil(refresh(env, kind, key, lang, k.v));
+    return { v: k.v, ttl: RETRY_MS / 1000 };
+  }
+  const v = await refresh(env, kind, key, lang, k?.v);
+  return { v, ttl: ttl(v, lasts(v)) };
+}
+
+// the whole answers from before R2, oldest first, 10 a minute (the Free plan: 10 ms of CPU a run, 100k row writes a day; done
+// in a week). Kinds nobody reads any more just go. Delete this function once `SELECT count(*) FROM answers WHERE partial = 0` is 0.
+export async function moveOld(env) {
+  const { results } = await env.DB.prepare('SELECT rowid AS id, kind, key, lang, json, fetched FROM answers WHERE partial = 0 ORDER BY fetched LIMIT 10').all();
+  const done = [];
+  await Promise.all(results.map(async (x) => {
+    try {
+      if (FETCH[x.kind] && !await env.ANSWERS.head(await place(x.kind, x.key, x.lang)))  // a newer one is there already: that one stays
+        await putR2(env, x.kind, x.key, x.lang, x.json, x.fetched + lasts({ status: x.json.includes('"status":"ok"') ? 'ok' : 'none' }));
+      done.push(x.id);
+    } catch (e) { console.log('not moved', x.kind, String(e)) }
+  }));
+  if (done.length) await env.DB.prepare(`DELETE FROM answers WHERE rowid IN (${done.map(() => '?')})`).bind(...done).run();
+  return done.length;
 }
 
 async function lookup(kind, url, env, ctx) {
   // an album: its title and its artist, one key (the language does not change an album's tags)
-  const name = kind === 'album'
+  const name = kind === 'album2'
     ? ((a, b) => a && b ? a + '\u001f' + b : '')((url.searchParams.get('album') ?? '').trim().slice(0, 200), (url.searchParams.get('artist') ?? '').trim().slice(0, 200))
     : (url.searchParams.get('name') ?? '').trim().slice(0, 200);
-  const lang = kind === 'album' ? 'en' : LANGS.includes(url.searchParams.get('lang')) ? url.searchParams.get('lang') : 'en';
-  if (!name) return json({ error: kind === 'album' ? 'album and artist required' : 'name required' }, 400);
+  const lang = kind === 'album2' ? 'en' : LANGS.includes(url.searchParams.get('lang')) ? url.searchParams.get('lang') : 'en';
+  if (!name) return json({ error: kind === 'album2' ? 'album and artist required' : 'name required' }, 400);
   const key = same(name);
-  // Cloudflare's cache in this data centre first: a hit never reaches D1 (a day at most, a half answer 10 minutes)
-  const ck = new Request(`https://meta.anantarultimate.com${url.pathname}?lang=${lang}&name=${encodeURIComponent(key)}`);
+  // Cloudflare's cache in this data centre first: a hit never reaches R2 or D1 (a day at most, a half answer 10 minutes)
+  const ck = new Request(`https://meta.anantarultimate.com/${kind}?lang=${lang}&name=${encodeURIComponent(key)}`);
   const hit = await caches.default.match(ck);
   if (hit) return hit;
   const { v, ttl } = await answer(env, ctx, kind, key, lang);
   const res = json(v, 200, { 'cache-control': `public, max-age=${ttl}` });
   ctx.waitUntil(caches.default.put(ck, res.clone()));
   return res;
+}
+
+// one half answer asked again, so the next asker gets the whole one (oldest first, 10 minutes after it was kept — one a minute
+// keeps a request's 50 D1 queries / 50 fetches)
+async function heal(env) {
+  const due = await env.DB.prepare('SELECT kind, key, lang, json FROM answers WHERE partial = 1 AND fetched < ? ORDER BY fetched LIMIT 1')
+    .bind(Date.now() - D1_MS).first();
+  if (!due) return;
+  if (!FETCH[due.kind]) return env.DB.prepare('DELETE FROM answers WHERE partial = 1 AND kind = ?').bind(due.kind).run();  // or it is first in line for ever
+  const v = JSON.parse(due.json);
+  await claim(env, due.kind, due.key, due.lang, v);
+  await refresh(env, due.kind, due.key, due.lang, v);
 }
 
 export default {
@@ -354,18 +421,13 @@ export default {
       if (url.pathname === '/v1/health') return json({ ok: true, source: env.SOURCE_SHA256 ?? null });
       return json({ error: 'not found' }, 404);
     } catch (e) {
+      console.log('server error', url.pathname, String(e));
       return json({ error: 'server error' }, 500);
     }
   },
-  // every minute: one half answer asked again, so the next asker gets the whole one (oldest first, 10 minutes after it
-  // was kept — one a minute keeps a request's 50 D1 queries / 50 fetches); 03:30 UTC: answers older than 60 days go
+  // every minute; the half answer first: people wait for that one, the move can be cut short by the CPU limit
   async scheduled(event, env) {
-    const t = new Date(event.scheduledTime);
-    if (t.getUTCHours() === 3 && t.getUTCMinutes() === 30) await env.DB.prepare('DELETE FROM answers WHERE fetched < ?').bind(Date.now() - 60 * 86400_000).run();
-    const due = await env.DB.prepare('SELECT kind, key, lang, json FROM answers WHERE partial = 1 AND fetched < ? ORDER BY fetched LIMIT 1')
-      .bind(Date.now() - KEEP_MS).first();
-    if (!due || !FETCH[due.kind]) return;
-    await claim(env, due.kind, due.key, due.lang);
-    await refresh(env, due.kind, due.key, due.lang, JSON.parse(due.json));
+    await heal(env).catch((e) => console.log('heal failed', String(e)));
+    await moveOld(env).catch((e) => console.log('move failed', String(e)));
   },
 };

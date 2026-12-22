@@ -1,4 +1,6 @@
 -- Infinity recipe server: shared answers so every Mac does not ask MusicBrainz / Wikipedia the same thing.
+-- Whole answers are in R2 (bucket infinity-meta-answers, src/index.js). This table: half answers waiting to be asked again, and
+-- until they are moved the whole ones from before 2026-12-21.
 CREATE TABLE IF NOT EXISTS answers (
   kind TEXT NOT NULL,      -- artist
   key TEXT NOT NULL,       -- normalized name
