@@ -19,4 +19,12 @@ void removeDevice(const std::string& id);
 bool hasDevice(const std::string& id);
 bool online(const std::string& id);  // a browser of it is open now
 long long sessionsGen();             // moves whenever a browser opens or goes (displays::listVersion)
+
+// AI assistants (ext.h, mcp.h; MusicApp/docs/MCP.md): an AI app's cloud reaches this Core through the same room, at
+// mcp.anantarultimate.com/<id>. That traffic is NOT sealed (such a cloud speaks plain https): the room passes each MCP
+// message on and keeps nothing. The connection is held while any assistant is on, even with Remote access off — then
+// no paired device gets in (the room is told an empty list, a hello is refused).
+std::string mcpAddress(const std::string& secretHex);  // the address the Owner pastes into the AI app (makes the room once)
+void mcpChanged();                                     // an assistant was added, changed, turned off or removed
+json::Value mcpStatus();                               // {connected, error?}: can an AI app reach this computer now
 }  // namespace remote

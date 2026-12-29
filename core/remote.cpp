@@ -8,8 +8,10 @@
 
 #include "crypto.h"
 #include "displays.h"
+#include "ext.h"
 #include "gzip.h"
 #include "library.h"
+#include "mcp.h"
 #include "paths.h"
 #include "stoppable.h"
 #include "users.h"
@@ -30,6 +32,10 @@
 namespace remote {
 namespace {
 std::atomic<long long> gSessionsGen{0};  // moves with every change of S().sessions (displays::listVersion: online)
+// Remote access itself is on (the setting). The room may be held while it is off — for an AI assistant (remote.h) — and
+// then no device gets in: a hello is told "not reachable" (never "unknown": pages and TVs read that as removed and
+// forget their pairing — review 2026-12-29), and nothing sealed is read
+std::atomic<bool> gOn{false};
 using namespace std::chrono_literals;
 
 constexpr int kApi = 1;                  // what the page checks: a newer page tells an older computer to update
@@ -38,6 +44,8 @@ constexpr long long kPendingSecs = 900;  // a device's link that was never used 
 // the room server; INFINITY_REMOTE_URL (tests: `wrangler dev` → ws://127.0.0.1:8787) points elsewhere
 const std::string kBase = getenv("INFINITY_REMOTE_URL") ? getenv("INFINITY_REMOTE_URL") : "wss://player.anantarultimate.com";
 const std::string kPage = (kBase.rfind("wss://", 0) == 0 ? "https://" : "http://") + kBase.substr(kBase.find("//") + 2);  // the web app
+// where an AI app posts (remote.h); INFINITY_MCP_URL (tests: `wrangler dev` → http://127.0.0.1:8788/mcp)
+const std::string kMcp = getenv("INFINITY_MCP_URL") ? getenv("INFINITY_MCP_URL") : "https://mcp.anantarultimate.com";
 
 struct Session {  // one open browser of a paired device
     std::string dev, enc, mac;
@@ -56,6 +64,7 @@ struct State {
     std::shared_ptr<ws::Socket> sock;  // the open connection, if any
     long long gen = 0;                 // which connection the callbacks belong to
     bool connected = false, closed = true;
+    bool byUs = false;                 // this side closed the connection on purpose (switched off / on, nothing needs the room): no wait before the next one
     std::string error;
     std::map<std::string, std::shared_ptr<Session>> sessions;  // by the room's browser id
     std::string lastEvent;             // the newest player state: for a device that opens later
@@ -77,6 +86,15 @@ json::Value config() {  // {on, room, key, devices: [{id, name, secret, next?, a
     return v;
 }
 void save(const json::Value& c) { S().lib->setSetting("remote", json::dump(c)); }
+json::Value withRoom() {  // under cfgMu: the setting, with this computer's room and key made if there were none
+    json::Value c = config();
+    if (c["room"].str().size() != 32 || c["key"].str().size() != 64) {
+        c.set("room", json::str(crypto::hex(crypto::random(16))));
+        c.set("key", json::str(crypto::hex(crypto::random(32))));
+        save(c);
+    }
+    return c;
+}
 
 std::string token(const std::string& secretHex) { return crypto::hex(crypto::hmac(crypto::unhex(secretHex), "infinity-room-token-v1")); }
 std::string tokenHash(const std::string& secretHex) { return crypto::hex(crypto::sha256(token(secretHex))); }
@@ -136,11 +154,24 @@ void sendText(const json::Value& m) {
 void pushAllow(const json::Value& c) {
     json::Value m, h;
     h.type = json::Value::Arr;
+    // every paired device, also while Remote access is off: an empty list would make the room close their pages as "not
+    // paired" (4003), and they forget their pairing. Off is kept on this side (hello, sealed)
     for (auto& d : c["devices"].arr) {
         h.push(json::str(tokenHash(d["secret"].str())));
         if (!d["next"].str().empty()) h.push(json::str(tokenHash(d["next"].str())));
     }
     m.set("t", json::str("allow"));
+    m.set("h", h);
+    sendText(m);
+}
+
+// the room learns which AI assistants' secrets it lets in (their SHA-256). Not under cfgMu's callers' other locks:
+// ext::aiHashes takes ext's own
+void pushMcp() {
+    json::Value m, h;
+    h.type = json::Value::Arr;
+    for (auto& x : ext::aiHashes()) h.push(json::str(x));
+    m.set("t", json::str("mcp"));
     m.set("h", h);
     sendText(m);
 }
@@ -211,6 +242,17 @@ void reply(const std::string& s, long long id, int st, const std::string& ct, st
 std::string viewFor(const std::string& data, const std::string& dev, std::map<int, std::string>& made);  // below, with events()
 
 void handle(const json::Value& j) {
+    if (j["t"].str() == "m") {  // an AI app's MCP message (the room checked its secret; mcp.cpp checks it again)
+        std::string out;
+        const int st = mcp::handle(j["k"].str(), j["b"].str(), out);
+        json::Value r;
+        r.set("t", json::str("m"));
+        r.set("i", j["i"]);
+        r.set("st", json::num(st));
+        r.set("b", json::str(out));
+        sendText(r);
+        return;
+    }
     const std::string m = j["m"].str("GET"), p = j["p"].str();
     int st = 403;
     std::string ct = "application/json", body = "{\"error\":\"Not from another device\"}";
@@ -263,6 +305,14 @@ void hello(const json::Value& m) {
     {
         std::lock_guard<std::mutex> l(cfgMu);
         json::Value c = config();
+        if (!c["on"].boolean()) {  // Remote access is off (the room is open for AI assistants only): as when this computer is away
+            json::Value r;
+            r.set("t", json::str("core"));
+            r.set("on", json::boolean(false));
+            r.set("s", json::str(s));
+            sendText(r);
+            return;
+        }
         dropExpired(c);
         json::Value devs = c["devices"];  // a copy to change (the reads are const), put back below
         json::Value* d = nullptr;
@@ -329,7 +379,7 @@ void sealed(const json::Value& m) {
     const std::string s = m["s"].str();
     auto x = session(s);
     std::string c;
-    if (!x || !crypto::unb64(m["c"].str(), c) || c.size() < 56) return;
+    if (!gOn || !x || !crypto::unb64(m["c"].str(), c) || c.size() < 56) return;
     std::string plain;
     {
         std::lock_guard<std::mutex> l(x->mu);
@@ -371,6 +421,12 @@ void onMessage(long long gen, std::string&& data, bool binary) {
         std::lock_guard<std::mutex> l(S().mu);
         S().sessions.erase(m["s"].str());
         gSessionsGen++;
+    } else if (t == "m") {  // an AI app's MCP message: a worker answers it (handle)
+        {
+            std::lock_guard<std::mutex> l(S().mu);
+            if (S().jobs.size() < 256) S().jobs.push_back(std::move(m));
+        }
+        S().cv.notify_all();
     }
 }
 
@@ -475,12 +531,18 @@ void run() {
     int backoff = 1;
     for (;;) {
         json::Value c = config();
-        if (!c["on"].boolean()) {
+        gOn = c["on"].boolean();
+        const bool forAi = !ext::aiHashes().empty();  // an AI assistant is on: the room is held for it (remote.h)
+        if (!c["on"].boolean() && !forAi) {
             std::unique_lock<std::mutex> l(S().mu);
             S().error.clear();
             if (!S().quit) S().cv.wait_for(l, 60s);
             if (S().quit) return;
             continue;
+        }
+        if (forAi) {
+            std::lock_guard<std::mutex> l(cfgMu);
+            c = withRoom();
         }
         const std::string room = c["room"].str(), key = c["key"].str();
         long long gen;
@@ -500,8 +562,11 @@ void run() {
                 S().error.clear();
             }
             fprintf(stderr, "remote: connected to %s\n", kBase.c_str());
-            std::lock_guard<std::mutex> l(cfgMu);
-            pushAllow(config());
+            {
+                std::lock_guard<std::mutex> l(cfgMu);
+                pushAllow(config());
+            }
+            pushMcp();
             S().cv.notify_all();
         };
         ev.message = [gen](std::string&& d, bool bin) { onMessage(gen, std::move(d), bin); };
@@ -533,8 +598,14 @@ void run() {
                 const bool tick = S().cv.wait_for(l, 30s) == std::cv_status::timeout;
                 l.unlock();
                 json::Value cur = config();
-                const bool keep = cur["on"].boolean() && cur["room"].str() == room;
-                if (!keep) ws::close(*sock);  // turned off: the closed callback ends the wait
+                const bool keep = (cur["on"].boolean() || !ext::aiHashes().empty()) && cur["room"].str() == room;
+                if (!keep) {  // turned off: the closed callback ends the wait
+                    {
+                        std::lock_guard<std::mutex> g(S().mu);
+                        S().byUs = true;
+                    }
+                    ws::close(*sock);
+                }
                 else if (tick) {
                     ws::send(*sock, "ping", false);
                     std::lock_guard<std::mutex> g(cfgMu);
@@ -545,8 +616,11 @@ void run() {
             S().sock.reset();
         }
         ws::close(*sock);
-        backoff = std::chrono::steady_clock::now() - opened > 60s ? 1 : std::min(backoff * 2, 60);
         std::unique_lock<std::mutex> l(S().mu);
+        // a connection that failed is tried again more and more slowly; one this side closed on purpose is not a failure
+        // (an assistant turned off and on again within a minute waited 2, 4, 8 … s for its address to work — 2026-12-29)
+        backoff = S().byUs ? 0 : std::chrono::steady_clock::now() - opened > 60s ? 1 : std::min(std::max(backoff, 1) * 2, 60);
+        S().byUs = false;
         if (S().cv.wait_for(l, std::chrono::seconds(backoff), [] { return S().quit; })) return;
     }
 }
@@ -606,14 +680,12 @@ json::Value status() {
 
 json::Value set(const json::Value& v) {
     std::string link;
+    bool flipped = false;  // switched on or off just now
     {
         std::lock_guard<std::mutex> l(cfgMu);
-        json::Value c = config();
-        if (c["room"].str().size() != 32 || c["key"].str().size() != 64) {
-            c.set("room", json::str(crypto::hex(crypto::random(16))));
-            c.set("key", json::str(crypto::hex(crypto::random(32))));
-        }
-        if (v.has("on")) c.set("on", json::boolean(v["on"].boolean()));
+        json::Value c = withRoom();
+        flipped = v.has("on") && v["on"].boolean() != c["on"].boolean();
+        if (v.has("on")) c.set("on", json::boolean(v["on"].boolean())), gOn = v["on"].boolean();
         if (!c.has("devices")) {
             json::Value a;
             a.type = json::Value::Arr;
@@ -657,9 +729,43 @@ json::Value set(const json::Value& v) {
         save(c);
         pushAllow(c);
     }
+    // on ⇄ off: the connection is made anew, so the room tells every open page "your computer is away" and, when it is
+    // back, they say hello again (accepted or told "not reachable", as it is now) — and no session outlives the switch.
+    // run() connects again by itself while Remote access or an AI assistant needs the room
+    if (flipped)
+        if (auto sock = current()) {
+            {
+                std::lock_guard<std::mutex> g(S().mu);
+                S().byUs = true;
+            }
+            ws::close(*sock);
+        }
     S().cv.notify_all();
     json::Value o = status();
     if (!link.empty()) o.set("link", json::str(link));
+    return o;
+}
+
+std::string mcpAddress(const std::string& secretHex) {
+    std::string room;
+    {
+        std::lock_guard<std::mutex> l(cfgMu);
+        room = withRoom()["room"].str();
+    }
+    std::string id = crypto::b64(crypto::unhex(room) + crypto::unhex(secretHex));  // 32 bytes → 43 letters, URL-safe
+    while (!id.empty() && id.back() == '=') id.pop_back();
+    for (auto& ch : id) ch = ch == '+' ? '-' : ch == '/' ? '_' : ch;
+    return kMcp + "/" + id;
+}
+void mcpChanged() {
+    pushMcp();
+    S().cv.notify_all();  // run(): connect now, or let go of a room nothing needs any more
+}
+json::Value mcpStatus() {
+    json::Value o;
+    std::lock_guard<std::mutex> l(S().mu);
+    o.set("connected", json::boolean(S().connected));
+    if (!S().connected && !S().error.empty()) o.set("error", json::str(S().error));
     return o;
 }
 }  // namespace remote

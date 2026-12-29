@@ -4,7 +4,10 @@ main = "src/index.js"
 compatibility_date = "2025-07-01"
 workers_dev = false  # only reachable via player.anantarultimate.com
 
-routes = [{ pattern = "player.anantarultimate.com", custom_domain = true }]
+# mcp.anantarultimate.com: AI assistants (MCP) — the same Worker: its /<id> requests go to src/index.js mcpRequest.
+# The web app's files answer on this host too (assets come before the Worker, see [assets]): harmless, the same public
+# files; to stop it the Worker would have to run first for every asset request, or MCP needs a Worker of its own.
+routes = [{ pattern = "player.anantarultimate.com", custom_domain = true }, { pattern = "mcp.anantarultimate.com", custom_domain = true }]
 
 # the web app: InfinityDesktop/ui/dist, copied in by deploy.sh (gitignored). Assets answer first; /v1/* reaches the Worker
 [assets]

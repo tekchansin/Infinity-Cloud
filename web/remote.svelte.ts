@@ -222,7 +222,7 @@ async function setup() {
         let again = false
         try { again = !sessionStorage.getItem('remote.reloaded'); sessionStorage.setItem('remote.reloaded', '1') } catch {}
         if (again) { reload(); return }
-        remoteState.error = tk('This browser did not start Infinity Core here — close the tab and open the page again.')
+        remoteState.error = tk('Infinity Core did not start in this browser — close the tab and open the page again.')
         return
       }
     }
